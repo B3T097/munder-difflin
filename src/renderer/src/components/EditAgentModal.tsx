@@ -13,9 +13,10 @@ import {
   buildSpawnCommand,
   modelsForProvider,
   inferAgentProvider,
-  providerPreset,
-  isClaudeProvider
+  providerPreset
 } from '@/store/config';
+import { modelFitsProvider, modelOnProviderChange, normalizeModelForProvider } from '@shared/providerModel';
+import { openCodeCommandKind } from '@shared/opencode';
 
 const ACCENTS: AccentColorName[] = ['coral', 'mint', 'sky', 'lemon', 'lilac', 'peach'];
 
@@ -42,6 +43,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
   const [model, setModel] = useState<string | undefined>(agent.model);
   const [description, setDescription] = useState(agent.description);
   const [goal, setGoal] = useState(agent.goal ?? '');
+  const [note, setNote] = useState<string | undefined>();
 
   useEffect(() => {
     void window.cth.getConfig().then(setConfig).catch(() => setConfig(null));
@@ -56,16 +58,17 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
     setModel(agent.model);
     setDescription(agent.description);
     setGoal(agent.goal ?? '');
+    setNote(undefined);
   }, [agent.id]);
 
   const pickProvider = (id: AgentProvider) => {
     setProvider(id);
-    if (!config) {
-      setModel(undefined);
-      return;
-    }
-    const nextModel = isClaudeProvider(id) ? config.defaultModel : config.providerDefaultModels?.[id];
-    setModel(nextModel);
+    // An existing agent that changes engine keeps its model only when that id
+    // is valid for the new engine. Otherwise it lands on CLI default — never on
+    // a different paid model we picked for the person.
+    const changed = modelOnProviderChange(id, model);
+    setModel(changed.model);
+    setNote(changed.reset ? `Model reset to CLI default: the previous id is not valid for ${providerPreset(id).label}.` : undefined);
   };
 
   const preset = providerPreset(provider);
@@ -76,8 +79,14 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
     const trimmedName = name.trim() || agent.name;
     const trimmedDescription = description.trim() || 'a fresh harness';
     const trimmedGoal = goal.trim();
+    const normalizedModel = normalizeModelForProvider(provider, model);
+    const fit = modelFitsProvider(provider, normalizedModel);
+    if (!fit.ok) {
+      setNote(`Model ${normalizedModel}: ${fit.reason}. Pick another model or CLI default.`);
+      return;
+    }
     const command = config
-      ? buildSpawnCommand(config, model, provider)
+      ? buildSpawnCommand(config, normalizedModel, provider)
       : agent.command;
 
     updateAgent(agent.id, {
@@ -85,7 +94,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
       character,
       accent,
       provider,
-      model,
+      model: normalizedModel,
       command,
       description: trimmedDescription,
       goal: trimmedGoal || undefined
@@ -228,12 +237,27 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
                       );
                     })}
                   </div>
+                  <input
+                    value={model ?? ''}
+                    onChange={(e) => setModel(e.target.value.trim() || undefined)}
+                    placeholder={provider === 'opencode' ? 'custom provider/model (e.g. deepseek/deepseek-flash)' : 'custom model id (blank = CLI default)'}
+                    aria-label="Model"
+                    style={{ ...inputStyle, marginTop: 6, fontFamily: 'var(--cth-font-mono)', fontSize: 13 }}
+                  />
                 </Row>
+              )}
+              {note && (
+                <span style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 12, color: 'var(--cth-coral)' }}>{note}</span>
               )}
 
               {engineEdited && (
                 <span data-edit-agent-engine-note style={{ fontSize: 12, color: 'var(--cth-ink-500)', lineHeight: '16px' }}>
                   Engine changes are saved for the next restart. Use Command Center → Floor to restart a live session onto a new provider/model now.
+                </span>
+              )}
+              {provider === 'opencode' && openCodeCommandKind(agent.command) === 'mini' && config?.autoMode && (
+                <span style={{ fontSize: 12, color: 'var(--cth-ink-700)', lineHeight: '16px' }}>
+                  OpenCode mini has no auto-approve flag. This agent starts in ask-first mode; use the OpenCode engine for autonomy.
                 </span>
               )}
             </Section>

@@ -4,7 +4,7 @@ import './electronPaths';
 import { AgentDemand } from '../core/agentDemand';
 import { localDemandAllowed } from '../shared/localDemand';
 import { joinCommandLine, tokenizeCommand } from '../shared/commandLine';
-import { commandWithModel } from '../shared/liveModel';
+import { commandWithModel, modelInCommand } from '../shared/liveModel';
 import { officePaths } from '../core/paths';
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, powerMonitor, powerSaveBlocker, screen, shell, Notification } from 'electron';
 import { spawn } from 'node:child_process';
@@ -1370,7 +1370,8 @@ const BACKEND_KEY_ENV: Record<string, string> = {
   openai: 'OPENAI_API_KEY',
   google: 'GEMINI_API_KEY',
   openrouter: 'OPENROUTER_API_KEY',
-  groq: 'GROQ_API_KEY'
+  groq: 'GROQ_API_KEY',
+  deepseek: 'DEEPSEEK_API_KEY'
 };
 const providerKeyRef = (backend: string): string => `apikey:${backend}`;
 
@@ -4634,18 +4635,21 @@ const agentDemand = new AgentDemand({
       { command?: string; cwd?: string; worktreePath?: string; model?: string; ptyId?: string } | undefined;
     const provider = inferAgentProvider(card?.command, a.provider);
     const fallback = buildWorkerLaunch({ requestProvider: provider, defaultCommand: readConfig().defaultCommand, autoMode: !!readConfig().autoMode });
-    const command = commandWithModel(card?.command ?? (a.isGod ? readConfig().godCommand : undefined) ?? fallback.command, card?.model ?? (a.isGod ? readConfig().godModel : undefined), provider);
+    const model = card?.model ?? modelInCommand(card?.command, provider) ?? (a.isGod ? readConfig().godModel : undefined) ?? fallback.model;
+    const command = commandWithModel(card?.command ?? (a.isGod ? readConfig().godCommand : undefined) ?? fallback.command, model, provider);
     const [bin, ...args] = tokenizeCommand(command ?? '');
     if (!saved && !bin) throw new Error(`${id}: no saved start command`);
-    const opts: AgentSpawnOptions = saved ? { ...saved, resume: true, isolate: false } : {
-      id: card?.ptyId ?? `pty-${id}`, cwd: card?.worktreePath && existsSync(card.worktreePath) ? card.worktreePath : card?.cwd ?? a.cwd,
-      command: bin, args, provider, hive: a, cols: 120, rows: 32, resume: true, isolate: false
-    };
+    const opts: AgentSpawnOptions = saved
+      ? { ...saved, model: saved.model ?? model, resume: true, isolate: false }
+      : {
+        id: card?.ptyId ?? `pty-${id}`, cwd: card?.worktreePath && existsSync(card.worktreePath) ? card.worktreePath : card?.cwd ?? a.cwd,
+        command: bin, args, provider, model, hive: a, cols: 120, rows: 32, resume: true, isolate: false
+      };
     const recipeCommand = saved ? joinCommandLine([saved.command, ...(saved.args ?? [])]) : command;
     liveWebContents()?.send(`pty:relaunch:${opts.id}`);
     const result = await spawnAgentCore(opts, liveWebContents());
     if (!result.ok) throw new Error(result.error ?? `${id} could not start`);
-    liveWebContents()?.send('hive:agentSpawned', spawnedCard({ ...a, id, ptyId: opts.id, command: recipeCommand, args: opts.args, provider }));
+    liveWebContents()?.send('hive:agentSpawned', spawnedCard({ ...a, id, ptyId: opts.id, command: recipeCommand, args: opts.args, model: opts.model, provider }));
   },
   stop: (id) => {
     const pty = ptyForAgent(id);
@@ -5168,7 +5172,7 @@ ipcMain.handle('customSecret:set', (_evt, payload: unknown) => {
   return saved;
 });
 // The key check (preview 15): keys that wait for the person's yes, and Done. Values never leave main.
-const PROVIDER_NAMES: Record<string, string> = { anthropic: 'Anthropic', openai: 'OpenAI', google: 'Google', openrouter: 'OpenRouter', groq: 'Groq' };
+const PROVIDER_NAMES: Record<string, string> = { anthropic: 'Anthropic', openai: 'OpenAI', google: 'Google', openrouter: 'OpenRouter', groq: 'Groq', deepseek: 'DeepSeek' };
 const keyCheck = keyCheckHandlers({
   held: integrations.heldSecrets,
   lastMove: integrations.lastSecretMove,
@@ -7292,6 +7296,7 @@ async function processSpawnRequest(filePath: string, from: string): Promise<void
   const spawnOpts: AgentSpawnOptions = {
     id: workerId, cwd, command: bin, cols: 120, rows: 32,
     args: launch.args,
+    model: launch.model,
     hive: meta, isolate, provider,
     ...(clone ? { mcpAs: clone.id } : {}),
     // In its source's folder with no worktree of its own it is not started at
@@ -7332,6 +7337,7 @@ async function processSpawnRequest(filePath: string, from: string): Promise<void
       cwd: res.worktreePath ?? cwd,
       command: launch.command,
       args: spawnOpts.args,
+      model: spawnOpts.model ?? launch.model,
       role: meta.role,
       worktreePath: res.worktreePath,
       // A clone wears its source's character and accent, from its saved card.
@@ -7344,7 +7350,7 @@ async function processSpawnRequest(filePath: string, from: string): Promise<void
   // tokenCap is optional plumbing (default unlimited) — only a positive finite cap is kept.
   const tokenCap = typeof raw.tokenCap === 'number' && Number.isFinite(raw.tokenCap) && raw.tokenCap > 0
     ? raw.tokenCap : undefined;
-  liveWorkers.set(workerId, { workerId, reqId, name: meta.name, slack, baseBranch, spawnedAt: Date.now(), tokenCap, request: raw, job: objective, provider: spawnOpts.provider ?? provider, model: modelFromArgs(spawnOpts.args ?? []), effort: effortFromArgs(spawnOpts.args ?? []), from, cloneOf: clone?.id });
+  liveWorkers.set(workerId, { workerId, reqId, name: meta.name, slack, baseBranch, spawnedAt: Date.now(), tokenCap, request: raw, job: objective, provider: spawnOpts.provider ?? provider, model: spawnOpts.model ?? launch.model ?? modelFromArgs(spawnOpts.args ?? []), effort: effortFromArgs(spawnOpts.args ?? []), from, cloneOf: clone?.id });
   if (from === ORCHESTRATOR_ASKER && (raw.origin === 'inbound' || raw.origin === 'slack')) inboundTemps.add(workerId);
 
   // Dispatch the objective via the standard inbox path (zero new transport),

@@ -93,6 +93,8 @@
     ],
     "opencode": [
       { "label": "CLI default", "minAppVersion": null, "maxAppVersion": null },
+      { "id": "deepseek/deepseek-flash", "label": "DeepSeek Flash (DeepSeek)", "minAppVersion": null, "maxAppVersion": null },
+      { "id": "deepseek/deepseek-v4-pro", "label": "DeepSeek V4 Pro (DeepSeek)", "minAppVersion": null, "maxAppVersion": null },
       { "id": "anthropic/claude-fable-5-2", "label": "Claude Fable 5.2 (Anthropic)", "minAppVersion": null, "maxAppVersion": null },
       { "id": "anthropic/claude-fable-5-1", "label": "Claude Fable 5.1 (Anthropic)", "minAppVersion": null, "maxAppVersion": null },
       { "id": "anthropic/claude-fable-5", "label": "Claude Fable 5 (Anthropic)", "minAppVersion": null, "maxAppVersion": null },

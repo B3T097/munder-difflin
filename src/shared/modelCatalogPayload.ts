@@ -14,7 +14,8 @@
  * payload (src/shared/heroPayload.ts), for the same reasons:
  *
  *   - every field lands in a React `<option>` as a text node, so it is escaped;
- *   - `id` is spliced into an agent's spawn command line as the `--model` value,
+ *   - `id` is spliced into an agent's spawn command line as the `--model` value
+ *     (or, for OpenCode 2.x, injected as configuration at spawn),
  *     so it is LENGTH-CAPPED and NEWLINE-FREE. A model id is a slug, and letting
  *     an unbounded remote string reach a command line is the one genuinely sharp
  *     edge on this path;

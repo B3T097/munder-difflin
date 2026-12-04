@@ -113,6 +113,18 @@ test('provider commands use matching models and equivalent bypass modes', () => 
   );
 });
 
+test('OpenCode 2.x command is root + standalone + auto, with no model on argv', () => {
+  assert.equal(
+    buildSpawnCommand(autoConfig, 'deepseek/deepseek-flash', 'opencode'),
+    'opencode --standalone --auto'
+  );
+  const noAuto = { defaultCommand: 'claude', autoMode: false };
+  assert.equal(
+    buildSpawnCommand(noAuto, 'deepseek/deepseek-flash', 'opencode'),
+    'opencode --standalone'
+  );
+});
+
 test('model picker options stay provider-specific', () => {
   assert.equal(
     modelsForProvider('claude').find((model) => model.id === 'claude-opus-5')?.label,
@@ -123,11 +135,9 @@ test('model picker options stay provider-specific', () => {
     [
       undefined,
       'gpt-6-astra',
-      'gpt-6-sol',
+      'gpt-6.1-sol',
       'gpt-5.6-sol',
-      'gpt-6-terra',
       'gpt-5.6-terra',
-      'gpt-6-luna',
       'gpt-5.6-luna'
     ]
   );

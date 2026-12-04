@@ -6,9 +6,12 @@ import {
   inferAgentProvider,
   isClaudeProvider,
   configuredCommandServes,
+  autoFlagForCommand,
+  deliversModelViaConfig,
   type AgentProvider,
   type AgentProviderPreset
 } from '@shared/agentProvider';
+import { normalizeModelForProvider } from '@shared/providerModel';
 import type { CustomAvatar } from '@shared/avatars';
 import type {
   ContextTriggerConfig,
@@ -264,11 +267,11 @@ export type { CatalogModel, ModelCatalog } from '@shared/modelCatalogPayload';
  *    follow the CLI instead of pinning preview model ids that drift.
  *  - qwen: qwen-code (`qwen`), the proxy-bridge CLI driving an OpenAI-compatible
  *    endpoint. Starting suggestions only. // TODO-verify the live list.
- *  - opencode: `--model` takes a `provider/model` slug; curated BYOK suggestions
- *    (`opencode models` / models.dev is the source of truth). `CLI default` is the
- *    PRESELECTED entry, because a BYOK slug the user holds no key for fails
- *    silently — see the recommendedOrchestratorModel note in agentProvider.ts.
- *    // TODO-verify exact live slugs (they drift).
+ *  - opencode: 2.x delivers the model through OPENCODE_CONFIG_CONTENT, so the
+ *    value is still a `provider/model` slug but is not written onto argv. The
+ *    curated BYOK suggestions are starting points (`opencode models` is the
+ *    source of truth). `CLI default` stays the preselected entry — see the
+ *    recommendedOrchestratorModel note in agentProvider.ts. // TODO-verify slugs
  *  - crush: `--model` takes a `provider/model-id` slug; free-text editable (Crush
  *    accepts arbitrary slugs). The local pick is an OpenAI-wire slug so traffic
  *    routes through the proxy (the harness overrides the `openai` provider's
@@ -477,15 +480,22 @@ export function buildSpawnCommand(
         ? config.defaultCommand || ''
         : preset.defaultCommand;
   let cmd = base;
-  if (preset.supportsModel && model && preset.modelFlag) {
+  // Interface-level arguments the app always supplies. OpenCode 2.x's
+  // --standalone is what makes per-agent configuration real.
+  if (preset.defaultArgs?.length) cmd = `${cmd} ${preset.defaultArgs.join(' ')}`;
+  const effectiveModel = normalizeModelForProvider(provider, model);
+  if (preset.supportsModel && effectiveModel && !deliversModelViaConfig(provider) && preset.modelFlag) {
     // Quote model values that contain whitespace (agy labels like
     // "Gemini 3.1 Pro (High)") so the command tokenizer keeps them one arg.
-    const m = /\s/.test(model) ? `"${model}"` : model;
+    const m = /\s/.test(effectiveModel) ? `"${effectiveModel}"` : effectiveModel;
     cmd = `${cmd} ${preset.modelFlag} ${m}`;
   }
-  // Auto (skip-permissions) mode appends each provider's own flag — Claude's
-  // bypassPermissions, Codex's dangerous bypass, Grok's always-approve, Kimi's
-  // auto, or agy's skip flag.
-  if (config.autoMode && preset.autoFlag) cmd = `${cmd} ${preset.autoFlag}`;
+  // Auto (skip-permissions) mode appends the flag the ACTUAL surface accepts.
+  // OpenCode's root TUI takes --auto; its mini surface does not. Other
+  // providers keep their preset's flag.
+  if (config.autoMode) {
+    const auto = autoFlagForCommand(provider, cmd);
+    if (auto) cmd = `${cmd} ${auto}`;
+  }
   return cmd;
 }

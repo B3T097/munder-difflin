@@ -1,8 +1,9 @@
 'use strict';
 
-// Crush and OpenCode paint their own (dark) backgrounds regardless of the app
-// theme. The spawn now hands every agent a COLORFGBG hint and writes a theme
-// into the per agent config dirs of both TUIs. Never into the user's ~/.config.
+// Crush paints its own (dark) background regardless of the app theme. The spawn
+// hands every agent a COLORFGBG hint and writes a theme into Crush's per-agent
+// config. OpenCode 2.x gets its identity/plugin through OPENCODE_CONFIG_CONTENT
+// instead; it must never replace the user's global config directory.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -85,7 +86,7 @@ test('no theme passed: no hint, no options block (old behaviour)', async (t) => 
   assert.equal(config.options, undefined);
 });
 
-test('opencode: theme lands in the per agent config dir as the system theme', async (t) => {
+test('opencode: a V2 plugin directory and identity are injected without replacing the global config dir', async (t) => {
   const home = tmpHome();
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const hive = new HiveManager(() => home);
@@ -94,10 +95,17 @@ test('opencode: theme lands in the per agent config dir as the system theme', as
     { id: 'oc-1', name: 'OpenCode', provider: 'opencode', cwd: home },
     { theme: 'light' }
   );
-  const dir = injection.env.OPENCODE_CONFIG_DIR;
-  assert.ok(dir, 'OPENCODE_CONFIG_DIR is set');
-  assert.ok(dir.startsWith(path.join(home, 'hive', 'agents', 'oc-1')), 'per agent dir, never ~/.config');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'tui.json'), 'utf8')).theme, 'system');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'opencode.json'), 'utf8')).theme, 'system');
+  // The app must never set OPENCODE_CONFIG_DIR: OpenCode treats it as the
+  // global config directory and stops loading the user's own plugins there.
+  assert.equal(injection.env.OPENCODE_CONFIG_DIR, undefined);
+  const pluginDir = injection.env.HIVE_OPENCODE_PLUGIN_DIR;
+  assert.ok(pluginDir, 'the V2 plugin directory is injected');
+  assert.ok(pluginDir.startsWith(path.join(home, 'hive', 'agents', 'oc-1')), 'per agent, never ~/.config');
+  const source = fs.readFileSync(path.join(pluginDir, 'index.js'), 'utf8');
+  assert.match(source, /Plugin\.define/);
+  assert.match(source, /ctx\.event\.subscribe/);
+  assert.match(source, /session\.execution\.succeeded/);
+  assert.ok(injection.env.HIVE_OPENCODE_IDENTITY, 'the identity file is injected');
+  assert.ok(fs.existsSync(injection.env.HIVE_OPENCODE_IDENTITY));
   assert.equal(injection.env.COLORFGBG, '0;15');
 });

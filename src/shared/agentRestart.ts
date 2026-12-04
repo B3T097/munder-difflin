@@ -17,7 +17,7 @@
  */
 import type { AgentProvider } from './agentProvider';
 import { commandEngineConflict } from './godCommand';
-import { modelInCommand } from './liveModel';
+import { modelInCommand, normalizeCommandForProvider } from './liveModel';
 
 export interface AgentRestartPlan {
   /** The exact line to spawn and to store as the agent's command. */
@@ -29,7 +29,12 @@ export interface AgentRestartPlan {
 }
 
 export function planAgentRestart(draft: string, resolved: string, provider: AgentProvider, storedModel: string | undefined): AgentRestartPlan {
-  const command = draft.trim() || resolved.trim();
+  const raw = draft.trim() || resolved.trim();
+  // Read the model BEFORE normalizing: an OpenCode root line from 0.6.0 may
+  // still carry the --model that the new interface rejects, and its value is
+  // the model the person actually chose.
+  const namedModel = modelInCommand(raw, provider);
+  const command = normalizeCommandForProvider(raw, provider);
   const conflict = commandEngineConflict(command, provider);
-  return { command, model: modelInCommand(command, provider) ?? storedModel, conflict };
+  return { command, model: namedModel ?? storedModel, conflict };
 }

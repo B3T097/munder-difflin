@@ -1234,7 +1234,7 @@
     "runningOpenModels": "Running open models? Step-by-step guides:",
     "runOnOpenModels": "run Munder Difflin on open models",
     "setUpMacMini": "set it up on a Mac Mini",
-    "autoModeCaveat": "⚠ In auto mode these engines run with full filesystem + shell access (no sandbox) — like Claude's bypass mode. Turn auto mode off (General) to make them ask first. Live end-to-end verification with real model calls is pending your keys / a local LLM."
+    "autoModeCaveat": "⚠ In auto mode these engines run with broad filesystem + shell access (no sandbox) — like Claude's bypass mode. OpenCode 2.x uses --auto, which approves only operations that are not explicitly denied; your own deny rules still apply. OpenCode mini has no auto flag and starts ask-first. Turn auto mode off (General) to make them ask first."
   },
   "devicePicker": {
     "microphone": "Microphone",

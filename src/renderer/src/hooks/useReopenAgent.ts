@@ -2,7 +2,7 @@ import { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useStore, type Agent } from '@/store/store';
 import { buildSpawnCommand, inferAgentProvider, tokenizeCommand } from '@/store/config';
-import { commandWithModel } from '@shared/liveModel';
+import { commandWithModel, modelInCommand } from '@shared/liveModel';
 import { respawnAgent, rendererRespawnDeps, type RespawnRecipe } from './respawnAgent';
 import { reopenArchivedAgent, reopenInFlight, type ReopenOutcome } from './reopenAgent';
 
@@ -12,7 +12,7 @@ export async function recipeFor(a: Agent): Promise<RespawnRecipe> {
   const cfg = await window.cth.getConfig();
   const command = commandWithModel(a.command, a.model, provider) || buildSpawnCommand(cfg, a.model, provider);
   const [exe, ...args] = tokenizeCommand(command);
-  return { provider, exe: exe ?? '', args };
+  return { provider, exe: exe ?? '', args, model: a.model ?? modelInCommand(a.command, provider) };
 }
 
 /**

@@ -27,7 +27,7 @@ import { inboxNudgeText, isInboxNudge, wakesReceiver } from '../../../shared/hiv
 import { isHandoffRequest } from '../../../shared/switchClear';
 import { isSteer } from '../../../shared/inboxThread';
 import { sizeClearReady } from '../../../shared/codexSizeClear';
-import { commandWithModel } from '../../../shared/liveModel';
+import { commandWithModel, modelInCommand } from '../../../shared/liveModel';
 import { effectiveGodCommand } from '../../../shared/godCommand';
 import { agentExitOf } from '../../../shared/agentExit';
 import { godRunning, refusedBecauseAlive } from '../../../shared/godBoot';
@@ -540,6 +540,7 @@ export function useHive(config: HarnessConfig | null): void {
         command: exe,
         provider: godProvider,
         args,
+        model: godModel,
         cols: 100,
         rows: 30,
         // Restore Michael's prior conversation across an app restart. His session
@@ -1704,6 +1705,7 @@ export function useHive(config: HarnessConfig | null): void {
           command: exe,
           provider,
           args,
+          model: a.model ?? modelInCommand(a.command, provider),
           cols,
           rows,
           // The worktree (if any) already exists on disk — re-enter it, do NOT

@@ -5,6 +5,8 @@ import { homedir } from 'node:os';
 import { DamagedFiles, type DamagedFile } from './damagedFile';
 import { parseGraphicsMode, type GraphicsMode } from '../shared/graphicsMode';
 import { providerPreset, type AgentProvider } from '../shared/agentProvider';
+import { modelFitsProvider, normalizeModelForProvider } from '../shared/providerModel';
+import { normalizeOpenCodeCommand, openCodeCommandKind } from '../shared/opencode';
 import { MCP_CATALOG, defaultMcpDefaults } from '../shared/mcpCatalog';
 import { sanitizeAgentCustomMcp, sanitizeAgentMcp, withAgentCustomMcp, withAgentMcp, type AgentCustomMcpMap } from '../shared/agentMcp';
 import { withAgentSkillOff, type AgentSkillsOffMap } from '../shared/agentSkills';
@@ -699,6 +701,49 @@ function withResponseStyleDefault(cfg: HarnessConfig): HarnessConfig {
   return { ...cfg, responseStyle: normalizeResponseStyle(cfg.responseStyle) };
 }
 
+/**
+ * OpenCode 2.x compatibility at the config boundary.
+ *
+ * A config written before the engine switch can carry a Claude bare id in
+ * `godModel` while `godProvider` is `opencode`; passing that through would
+ * either be rejected or (worse) fall back to a different model silently. The
+ * legacy DeepSeek id is renamed only on the direct DeepSeek path. Commands are
+ * normalized too, because `godCommand` is replayed on every boot.
+ */
+function withOpenCodeCompat(cfg: HarnessConfig): HarnessConfig {
+  const provider = cfg.godProvider ?? 'claude';
+  let godModel = cfg.godModel;
+  let godCommand = cfg.godCommand;
+  let providerDefaultModels = cfg.providerDefaultModels;
+  if (provider === 'opencode') {
+    godModel = normalizeModelForProvider('opencode', godModel);
+    if (godModel && !modelFitsProvider('opencode', godModel).ok) godModel = undefined;
+    if (godCommand && openCodeCommandKind(godCommand) !== 'other') {
+      const normalized = normalizeOpenCodeCommand(godCommand, { model: godModel });
+      godCommand = normalized.command;
+      if (!godModel && normalized.model) {
+        godModel = normalizeModelForProvider('opencode', normalized.model);
+        if (godModel && !modelFitsProvider('opencode', godModel).ok) godModel = undefined;
+      }
+    }
+  }
+  if (providerDefaultModels?.opencode !== undefined) {
+    const current = providerDefaultModels.opencode;
+    const next = normalizeModelForProvider('opencode', current);
+    const keeps = !!next && modelFitsProvider('opencode', next).ok;
+    if (!keeps || next !== current) {
+      const copy = { ...providerDefaultModels };
+      if (keeps) copy.opencode = next;
+      else delete copy.opencode;
+      providerDefaultModels = copy;
+    }
+  }
+  if (godModel === cfg.godModel && godCommand === cfg.godCommand && providerDefaultModels === cfg.providerDefaultModels) {
+    return cfg;
+  }
+  return { ...cfg, godModel, godCommand, providerDefaultModels };
+}
+
 /** Set once `migrateTriggersV1` has run in THIS process. `writeConfig` reads
  *  before it writes, so without an in-memory latch the migration's own persist
  *  would re-enter `readConfig` and run the migration a second time before
@@ -881,7 +926,7 @@ function readWhole(): HarnessConfig {
   // No file yet = a first run with nothing to migrate; the defaults ARE the
   // post-migration shape. Deliberately does not persist — a bare read must not
   // conjure a config.json before onboarding has written one.
-  if (!existsSync(p)) { lastRead = null; configDamage.read(p, 'object'); return withResponseStyleDefault(withTriggerDefaults({ ...DEFAULTS })); }
+  if (!existsSync(p)) { lastRead = null; configDamage.read(p, 'object'); return withResponseStyleDefault(withOpenCodeCompat(withTriggerDefaults({ ...DEFAULTS }))); }
   let id: { ino: number; size: number; mtimeMs: number } | null = null;
   try { const st = statSync(p); id = { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs }; } catch { id = null; }
   if (id && lastRead && lastRead.path === p && lastRead.ino === id.ino && lastRead.size === id.size && lastRead.mtimeMs === id.mtimeMs) {
@@ -896,12 +941,12 @@ function readWhole(): HarnessConfig {
   if (!read.ok) {
     lastRead = null;
     if (read.why === 'unreadable' && lastGoodConfig?.path === p) return structuredClone(lastGoodConfig.cfg);
-    return withResponseStyleDefault(withTriggerDefaults({ ...DEFAULTS }));
+    return withResponseStyleDefault(withOpenCodeCompat(withTriggerDefaults({ ...DEFAULTS })));
   }
   try {
     const parsed = read.value as Partial<HarnessConfig>;
     const cfg = withResponseStyleDefault(
-      normalizeStoredHomes(migrateOpus55Default(migrateTempsOnV053(migrateTriggersV1(migrateCompactBarV056(withTriggerDefaults({ ...DEFAULTS, ...parsed }))))))
+      withOpenCodeCompat(normalizeStoredHomes(migrateOpus55Default(migrateTempsOnV053(migrateTriggersV1(migrateCompactBarV056(withTriggerDefaults({ ...DEFAULTS, ...parsed })))))))
     );
     // A migration above may have saved the file, which changes its identity:
     // keep the result against the identity AFTER, or the next read misses once.
@@ -911,7 +956,7 @@ function readWhole(): HarnessConfig {
     return cfg;
   } catch {
     lastRead = null;
-    return withResponseStyleDefault(withTriggerDefaults({ ...DEFAULTS }));
+    return withResponseStyleDefault(withOpenCodeCompat(withTriggerDefaults({ ...DEFAULTS })));
   }
 }
 
@@ -1007,7 +1052,7 @@ function persistConfig(next: HarnessConfig, opts: { overDamaged?: boolean } = {}
   // subscribers must see the same complete config a read gives them, never a
   // half-filled one. Skip the migration — it saves in its own right, and has
   // already run against what this change was built on.
-  const view = withResponseStyleDefault(normalizeStoredHomes(withTriggerDefaults({ ...DEFAULTS, ...next })));
+  const view = withResponseStyleDefault(withOpenCodeCompat(normalizeStoredHomes(withTriggerDefaults({ ...DEFAULTS, ...next }))));
   // The change is already saved, so one failed subscriber must not fail the save
   // for its caller, nor stop the subscribers after it.
   for (const listener of configWriteListeners) {
@@ -1205,7 +1250,7 @@ export function resetConfig(): HarnessConfig {
   // false`, and a latch left set would keep the flag from ever being written again
   // in this process. The migration itself is a no-op on defaults either way.
   triggersMigrationRan = false;
-  return withResponseStyleDefault(withTriggerDefaults({ ...DEFAULTS }));
+  return withResponseStyleDefault(withOpenCodeCompat(withTriggerDefaults({ ...DEFAULTS })));
 }
 
 /** Model ids by tier (Lane A #6.4). Kept in sync with the claude list in
@@ -1234,9 +1279,12 @@ export function modelForRole(
 ): string | undefined {
   if (meta.isGod) {
     // GOD engine is selectable: an explicit godModel wins, else the chosen
-    // provider's recommended orchestrator model, else the legacy Opus default.
-    const preset = providerPreset(config?.godProvider ?? 'claude');
-    return config?.godModel ?? preset.recommendedOrchestratorModel ?? MODEL_GOD;
+    // provider's recommended orchestrator model. MODEL_GOD is a Claude id, so
+    // it may only be the fallback for Claude — handing it to OpenCode was the
+    // bare-id half of issue #703.
+    const provider = config?.godProvider ?? 'claude';
+    const preset = providerPreset(provider);
+    return config?.godModel ?? preset.recommendedOrchestratorModel ?? (provider === 'claude' ? MODEL_GOD : undefined);
   }
   const hay = `${meta.role ?? ''} ${(meta.capabilities ?? []).join(' ')}`.toLowerCase();
   if (/\b(triage|rout|verif|lint|format|summar|classif|label)/.test(hay)) return MODEL_HELPER;

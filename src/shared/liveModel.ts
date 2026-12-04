@@ -11,10 +11,12 @@
  * default by main.
  *
  * One rule answers both: the store's `model` is the model last seen running,
- * and every respawn writes it into the command line it replays.
+ * and every respawn writes it into the command line it replays — or, for
+ * OpenCode 2.x, carries it beside the command as the config-delivered model.
  */
-import { providerPreset, type AgentProvider } from './agentProvider';
+import { deliversModelViaConfig, legacyModelFlagsForProvider, providerPreset, type AgentProvider } from './agentProvider';
 import { tokenizeCommand } from './commandLine';
+import { openCodeCommandKind } from './opencode';
 
 /** The live model in a hook payload, or undefined.
  *   - Claude Code's status line sends `model: { id, display_name }`.
@@ -91,29 +93,90 @@ const sameWords = (a: readonly string[], b: readonly string[]): boolean => a.len
  */
 export function modelInCommand(command: string | undefined, provider: AgentProvider): string | undefined {
   const preset = providerPreset(provider);
-  if (!command || !preset.supportsModel || !preset.modelFlag) return undefined;
-  const flag = preset.modelFlag;
+  if (!command || !preset.supportsModel) return undefined;
+  const flags = new Set(legacyModelFlagsForProvider(provider));
   const short = SHORT_MODEL_FLAG[provider];
+  if (short) flags.add(short);
   const words = wordsOf(command.trim());
   for (let i = 1; i < words.length; i++) {
     const w = words[i];
     if (w.quoted) continue;
     if (w.value === '--') return undefined;
-    if (w.value === flag || (short !== undefined && w.value === short)) {
+    if (flags.has(w.value)) {
       const next = words[i + 1];
       return next !== undefined && (next.quoted || !next.value.startsWith('-')) ? next.value : undefined;
     }
-    if (w.value.startsWith(`${flag}=`)) return w.value.slice(flag.length + 1) || undefined;
+    for (const flag of flags) {
+      if (w.value.startsWith(`${flag}=`)) return w.value.slice(flag.length + 1) || undefined;
+    }
   }
   return undefined;
+}
+
+/** Remove every model flag (and its value) from a saved line, preserving the
+ *  rest byte for byte. Used when the model travels by configuration: leaving a
+ *  `--model` behind would reintroduce the exact flag the interface rejects. */
+function stripModelFlagsFromLine(line: string, provider: AgentProvider): string {
+  const preset = providerPreset(provider);
+  if (!preset.supportsModel) return line;
+  const flags = new Set(legacyModelFlagsForProvider(provider));
+  const short = SHORT_MODEL_FLAG[provider];
+  if (short) flags.add(short);
+  const words = wordsOf(line);
+  const spans: { start: number; end: number }[] = [];
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i];
+    if (w.quoted) continue;
+    if (w.value === '--') break;
+    let matched: string | undefined;
+    if (flags.has(w.value)) matched = w.value;
+    else {
+      for (const flag of flags) {
+        if (w.value.startsWith(`${flag}=`)) { matched = flag; break; }
+      }
+    }
+    if (!matched) continue;
+    const next = words[i + 1];
+    const takes = w.value === matched && next !== undefined && (next.quoted || !next.value.startsWith('-'));
+    spans.push({ start: w.start, end: takes ? next.end : w.end });
+    if (takes) i++;
+  }
+  if (spans.length === 0) return line;
+  let text = '';
+  let cursor = 0;
+  for (const span of spans) {
+    text += line.slice(cursor, span.start).replace(/[ \t]+$/, '');
+    cursor = span.end;
+  }
+  text += line.slice(cursor);
+  return text.trim();
+}
+
+/** The line to persist/replay for a provider: OpenCode's root TUI cannot carry
+ *  a model flag, so a saved one is removed. Other providers and OpenCode mini
+ *  are untouched. */
+export function normalizeCommandForProvider(command: string | undefined, provider: AgentProvider): string {
+  const line = (command ?? '').trim();
+  if (!line) return line;
+  if (deliversModelViaConfig(provider) && openCodeCommandKind(line) === 'root') {
+    return stripModelFlagsFromLine(line, provider);
+  }
+  return line;
 }
 
 export function commandWithModel(command: string | undefined, model: string | undefined, provider: AgentProvider): string {
   const line = (command ?? '').trim();
   const preset = providerPreset(provider);
   const want = model?.trim();
-  if (!line || !want || !preset.supportsModel || !preset.modelFlag) return line;
-  const flag = preset.modelFlag;
+  // OpenCode's main TUI has no model flag. Strip any saved one; the model
+  // travels beside the command and is injected as configuration at spawn.
+  if (line && deliversModelViaConfig(provider) && openCodeCommandKind(line) === 'root') {
+    return stripModelFlagsFromLine(line, provider);
+  }
+  // `mini`/`run` accept a model flag even though the provider's default
+  // surface does not. Ask the command, not the preset.
+  const flag = preset.modelDelivery === 'opencode-config' ? undefined : preset.modelFlag;
+  if (!line || !want || !preset.supportsModel || !flag) return line;
   const short = SHORT_MODEL_FLAG[provider];
 
   // How the new model is written. A value starting with a dash would be read

@@ -45,6 +45,8 @@ export interface RespawnRecipe {
   provider: AgentProvider;
   exe: string;
   args: string[];
+  /** The model the recipe runs on; config-delivered for OpenCode 2.x. */
+  model?: string;
 }
 
 /** The spawn arguments this module produces — a structural subset of the
@@ -55,6 +57,7 @@ export interface RespawnSpawnOptions {
   command: string;
   provider: AgentProvider;
   args: string[];
+  model?: string;
   cols: number;
   rows: number;
   isolate: boolean;
@@ -125,6 +128,7 @@ export async function respawnAgent(
       command: recipe.exe,
       provider: recipe.provider,
       args: recipe.args,
+      model: recipe.model,
       cols: COLS,
       rows: ROWS,
       // The worktree (if any) already exists — cd into it, never create one.

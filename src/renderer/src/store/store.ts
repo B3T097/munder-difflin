@@ -5,7 +5,10 @@ import type { CustomAvatar } from '@shared/avatars';
 import { retireRestorableLists } from '@/hooks/restoreGate';
 import { setCustomAvatars } from '@/scene/office/avatarRegistry';
 import type { StatusKind } from '@/components/PixelBadge';
-import type { AgentProvider } from '@shared/agentProvider';
+import { inferAgentProvider, type AgentProvider } from '@shared/agentProvider';
+import { modelInCommand, normalizeCommandForProvider } from '@shared/liveModel';
+import { modelFitsProvider, normalizeModelForProvider } from '@shared/providerModel';
+import { normalizeOpenCodeCommand } from '@shared/opencode';
 import { agentExitOf, type AgentExit } from '@shared/agentExit';
 import type { HireManifest } from '@shared/hire';
 import {
@@ -619,12 +622,37 @@ function persistedSlice(
 /** The action of an agent that has not run here, kept across a relaunch. */
 const NEVER_STARTED_ACTION = 'never started here';
 
+/** Set when a loaded card was migrated, so the normalized roster is written
+ *  back once instead of being re-derived on every launch. */
+let rosterMigrated = false;
+
+/** Fold a persisted card onto the provider rules of this build. It reads the
+ *  legacy model flag BEFORE removing it, renames the retired direct-DeepSeek
+ *  id only for OpenCode, and drops a model that cannot fit the engine. */
+function normalizePersistedAgent<T extends { command?: string; provider?: AgentProvider; model?: string }>(a: T): T {
+  const provider = inferAgentProvider(a.command, a.provider);
+  const named = modelInCommand(a.command, provider);
+  let model = normalizeModelForProvider(provider, a.model ?? named);
+  let command = normalizeCommandForProvider(a.command, provider);
+  if (provider === 'opencode') {
+    const normalized = normalizeOpenCodeCommand(command, { model, standalone: false });
+    command = normalized.command;
+    model = normalizeModelForProvider(provider, model ?? normalized.model);
+  }
+  if (model && !modelFitsProvider(provider, model).ok) model = undefined;
+  if (command !== a.command || model !== a.model || provider !== a.provider) {
+    rosterMigrated = true;
+    return { ...a, command, model, provider };
+  }
+  return a;
+}
+
 function loadPersistedAgents(): Agent[] {
   try {
     const parsed = persistedSlice(LS_AGENTS, fileRoster?.agents);
     if (!parsed.length) return [];
     // Reset volatile run-state; the PTY stream / mock loop will repopulate it.
-    return parsed.map((a) => ({
+    return parsed.map((a) => normalizePersistedAgent({
       ...a,
       progress: 0,
       status: 'idle',
@@ -653,7 +681,7 @@ function loadPersistedArchived(): Agent[] {
     const parsed = persistedSlice(LS_ARCHIVED, fileRoster?.archived);
     if (!parsed.length) return [];
     // Archived agents have no live process — force the flag + clear run-state.
-    return parsed.map((a) => ({
+    return parsed.map((a) => normalizePersistedAgent({
       ...a,
       archived: true,
       status: 'idle',
@@ -686,7 +714,7 @@ function loadPersistedRestorable(): Agent[] {
     const parsed = persistedSlice(LS_RESTORABLE, fileRoster?.restorable);
     if (!parsed.length) return [];
     // No live process — clear run-state; the spawn recipe fields are what matter.
-    return parsed.map((a) => ({
+    return parsed.map((a) => normalizePersistedAgent({
       ...a,
       status: 'idle',
       carrying: undefined,
@@ -855,6 +883,9 @@ rosterMirror.selectedId = initialSelectedId;
 if (useLocalFallback && rosterMirror.agents.length + rosterMirror.archived.length + rosterMirror.restorable.length > 0) {
   scheduleRosterFlush();
 }
+// A migration from an OpenCode 1.x/0.6.0 recipe is persisted once, so the next
+// launch starts from the normalized line instead of re-deriving it forever.
+if (rosterMigrated) scheduleRosterFlush();
 
 let queuedSeq = 0;
 /** Process-unique id for a queued message (timestamp + counter avoids collisions

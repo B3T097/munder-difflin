@@ -18,7 +18,7 @@ const ts = require('typescript');
 
 const SHARED = path.join(__dirname, '..', 'src', 'shared');
 const out = fs.mkdtempSync(path.join(os.tmpdir(), 'agentprov-'));
-for (const name of ['claudeCommands', 'codexCommands', 'grokCommands', 'agentProvider']) {
+for (const name of ['claudeCommands', 'codexCommands', 'grokCommands', 'commandLine', 'opencode', 'agentProvider']) {
   const src = fs.readFileSync(path.join(SHARED, `${name}.ts`), 'utf8');
   const js = ts.transpileModule(src, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
@@ -45,12 +45,12 @@ test('inferAgentProvider maps the copilot binary (with path/flags) to copilot', 
   assert.strictEqual(ap.inferAgentProvider('/usr/local/bin/copilot --model gpt-5.4'), 'copilot');
 });
 
-test('copilot preset builds the documented non-interactive print-mode shape', () => {
+test('copilot preset builds the documented interactive shape', () => {
   const p = ap.providerPreset('copilot');
   assert.strictEqual(p.defaultCommand, 'copilot', 'default command binary');
-  assert.strictEqual(p.initialPromptFlag, '-p', 'prompt rides in via -p');
-  assert.strictEqual(ap.autoModeFlagForProvider('copilot'), '-s --allow-all-tools --no-ask-user');
-  assert.strictEqual(p.autoFlag, '-s --allow-all-tools --no-ask-user', 'autoFlag mirrors autoModeFlag');
+  assert.strictEqual(p.initialPromptFlag, '-i', 'prompt rides in via -i; -p is print mode and exits');
+  assert.strictEqual(ap.autoModeFlagForProvider('copilot'), '--allow-all-tools --no-ask-user');
+  assert.strictEqual(p.autoFlag, '--allow-all-tools --no-ask-user', 'autoFlag mirrors autoModeFlag');
 });
 
 test('copilot passes model + resume through, non-hiveAware, never auto-receives inbox', () => {
@@ -91,6 +91,19 @@ test('cursor preset is interactive (no -p), uses force+trust auto flags, types s
 test('codex preset still resolves (no regression)', () => {
   assert.strictEqual(ap.inferAgentProvider('codex'), 'codex');
   assert.strictEqual(ap.providerPreset('codex').defaultCommand, 'codex');
+});
+
+test('OpenCode preset delivers the model by config and keeps auto on the root TUI', () => {
+  const p = ap.providerPreset('opencode');
+  assert.equal(p.defaultCommand, 'opencode');
+  assert.equal(p.modelFlag, undefined, 'root TUI has no --model');
+  assert.equal(p.modelDelivery, 'opencode-config');
+  assert.deepEqual(p.legacyModelFlags, ['--model', '-m']);
+  assert.deepEqual(p.defaultArgs, ['--standalone']);
+  assert.equal(ap.modelFlagForProvider('opencode'), undefined);
+  assert.equal(ap.deliversModelViaConfig('opencode'), true);
+  assert.equal(ap.autoFlagForCommand('opencode', 'opencode'), '--auto');
+  assert.equal(ap.autoFlagForCommand('opencode', 'opencode mini'), '');
 });
 
 test('gemini approval-mode values are explicit auto-mode stances', () => {

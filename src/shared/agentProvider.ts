@@ -16,6 +16,7 @@ import type { CmdGroup } from './claudeCommands';
 import { COMMAND_GROUPS as CLAUDE_COMMAND_GROUPS } from './claudeCommands';
 import { CODEX_COMMAND_GROUPS } from './codexCommands';
 import { GROK_COMMAND_GROUPS } from './grokCommands';
+import { openCodeAutoFlagForCommand } from './opencode';
 
 // NOTE: 'claw' (claw-code) was removed as a selectable provider — its upstream is
 // an unmaintained "museum exhibit" repo, not a production CLI. Re-add a supported
@@ -74,8 +75,24 @@ export interface AgentProviderPreset {
   autoModeFlag: string;
   /** Show a model picker and splice the model into the command. */
   supportsModel: boolean;
-  /** Flag that selects the session model, e.g. `--model`. */
+  /** Flag that selects the session model on the interface this preset actually
+   *  spawns. Undefined when the model travels by configuration instead
+   *  (OpenCode 2.x's main TUI rejects `--model`). */
   modelFlag?: string;
+  /** How the model reaches this interface. Default `arg` (the modelFlag).
+   *  `opencode-config` means `OPENCODE_CONFIG_CONTENT.model`. */
+  modelDelivery?: 'arg' | 'opencode-config';
+  /** Environment/config key the model goes into when modelDelivery is not arg. */
+  configModelKey?: string;
+  /** Historic model flags a saved command may still carry. They are read for
+   *  migration and removed from interfaces that no longer accept them. */
+  legacyModelFlags?: string[];
+  /** How autonomy reaches this interface. Default `flag` (autoFlag). */
+  autoDelivery?: 'flag' | 'opencode-auto';
+  /** Arguments the app always supplies for this interface (for example
+   *  OpenCode's per-agent `--standalone`). Kept separate from auto/model so a
+   *  custom command can be normalized without guessing. */
+  defaultArgs?: string[];
   /** Flag appended when the floor is in auto (skip-permissions) mode.
    *  PR #54 consumers read this; mirrors `autoModeFlag`. */
   autoFlag?: string;
@@ -400,27 +417,31 @@ export const AGENT_PROVIDER_PRESETS: AgentProviderPreset[] = [
     label: 'OpenCode',
     defaultCommand: 'opencode',
     commandGroups: [],
-    // Auto mode starts it as `opencode --auto`.
-    // `--auto` approves every permission that is not explicitly denied
-    // (opencode --help, 1.18.30 and 1.19.5). The permission JSON alone (OPENCODE_CONFIG_CONTENT,
-    // permission:allow for edit, bash and webfetch, built in spawnAgentCore only
-    // when autoMode is on) left the rest asking: an agent of f052 stopped on
-    // "Allow once / Allow always / Reject" for its own workspace folder. Gated
-    // by the floor's `config.autoMode` as every engine's flag is (Pam guardrail
-    // #2); an agent whose saved line has no flag gets it at its start
-    // (argsWithAutoModeFlag), and a line that has it keeps one.
+    // OpenCode 2.x's main TUI rejects `--model` but accepts `--auto`; `mini`
+    // accepts `--model` but rejects `--auto`. The preset describes the MAIN TUI,
+    // because that is what a permanent hive agent needs: --prompt, --session,
+    // --auto and a per-process config. The model is delivered through
+    // OPENCODE_CONFIG_CONTENT.model (with --standalone), not argv.
     autoModeFlag: '--auto',
     autoFlag: '--auto',
+    autoDelivery: 'opencode-auto',
     supportsModel: true,
-    modelFlag: '--model', // value form: provider/model, e.g. anthropic/claude-sonnet-4-5
+    modelFlag: undefined,
+    modelDelivery: 'opencode-config',
+    configModelKey: 'model',
+    legacyModelFlags: ['--model', '-m'],
+    // A private server per agent is what makes OPENCODE_CONFIG_CONTENT apply
+    // (the shared background service owns config and ignores it) and keeps two
+    // agents' permission/model postures from leaking into each other.
+    defaultArgs: ['--standalone'],
     hiveAware: false, // no --append-system-prompt/--settings; protocol rides in via --prompt
-    // NATIVE PLUGIN bridge (god Decision 1): OpenCode has no Claude-shaped Stop hook,
-    // but its plugin API DOES expose a real lifecycle event (session.idle). A bundled
-    // per-agent plugin drains the inbox on idle and posts HIVE_SOCK payloads — the
-    // same Stop→drain semantics as codex's hooks, provider-agnostic, no traffic
-    // interception. Modeled as a `hooks` bridge with a new `opencode` shim so it
-    // reuses the existing hooks dispatch arm (installOpenCodePlugin, sibling of
-    // installCodexHooks). The config-injection proxy is the documented fallback only.
+    // NATIVE PLUGIN bridge (god Decision 1): OpenCode 2.x has no Claude-shaped
+    // Stop hook, but its V2 plugin API exposes the end-of-turn event
+    // (session.execution.succeeded; older docs call it session.idle). A bundled
+    // per-agent plugin drains the inbox on that event and posts HIVE_SOCK
+    // payloads — the same Stop→drain semantics as codex's hooks, no traffic
+    // interception. Modeled as a `hooks` bridge with the `opencode` shim so it
+    // reuses the existing hooks dispatch arm (installOpenCodePlugin).
     bridge: { kind: 'hooks', shim: 'opencode' },
     // god-eligible. NOTE: the plugin bridge is architecturally verified (event surface
     // + payload contract) but its live runtime (auto-load + session.idle firing +
@@ -752,6 +773,34 @@ export function autoModeFlagForProvider(provider: AgentProvider): string {
   return providerPreset(provider).autoModeFlag ?? '';
 }
 
+/** The model flag this interface actually accepts. Undefined means the model
+ *  must travel by configuration (or the provider has no model picker). */
+export function modelFlagForProvider(provider: AgentProvider): string | undefined {
+  const preset = providerPreset(provider);
+  return preset.modelDelivery === 'opencode-config' ? undefined : preset.modelFlag;
+}
+
+/** True when this provider's model reaches it through injected configuration. */
+export function deliversModelViaConfig(provider: AgentProvider): boolean {
+  return providerPreset(provider).modelDelivery === 'opencode-config';
+}
+
+/** Historic model flags a saved command may carry. */
+export function legacyModelFlagsForProvider(provider: AgentProvider): string[] {
+  const preset = providerPreset(provider);
+  if (preset.legacyModelFlags?.length) return preset.legacyModelFlags;
+  return preset.modelFlag ? [preset.modelFlag] : [];
+}
+
+/** The auto flag valid for THIS command line, not merely for the provider.
+ *  OpenCode mini is the important case: it rejects the flag the root TUI
+ *  accepts. Every other provider keeps its preset's flag. */
+export function autoFlagForCommand(provider: AgentProvider, command?: string): string {
+  const preset = providerPreset(provider);
+  if (preset.autoDelivery === 'opencode-auto') return openCodeAutoFlagForCommand(command) ?? '';
+  return preset.autoModeFlag ?? '';
+}
+
 /** Idempotently append a provider's auto-mode flag to an args array, honoring the
  *  user's global autoMode toggle. The renderer's Add Agent flow bakes this same
  *  flag into the command STRING before a GUI hire ever reaches the shared spawn
@@ -759,10 +808,12 @@ export function autoModeFlagForProvider(provider: AgentProvider): string {
  *  contains it by the time it gets here — this is a no-op for that path. A
  *  main-only spawn (an ephemeral worker, a voice hire) never passes through that
  *  renderer step, so without this it got neither the flag nor any equivalent,
- *  leaving it in an ask-first posture no one could ever answer. */
-export function argsWithAutoModeFlag(args: string[], autoMode: boolean, provider: AgentProvider): string[] {
+ *  leaving it in an ask-first posture no one could ever answer.
+ *
+ *  `command` lets an OpenCode `mini` line opt out: the flag would kill it. */
+export function argsWithAutoModeFlag(args: string[], autoMode: boolean, provider: AgentProvider, command?: string): string[] {
   if (!autoMode) return args;
-  const flag = autoModeFlagForProvider(provider);
+  const flag = autoFlagForCommand(provider, command ?? providerPreset(provider).defaultCommand);
   if (!flag) return args;
   if (hasAutoModeStance(args, provider)) return args;
   return [...args, ...flag.trim().split(/\s+/)];

@@ -236,6 +236,9 @@ export interface SpawnPtyOptions {
   /** Which CLI to spawn; usually inferred from `command` in the main process. */
   provider?: AgentProvider;
   args?: string[];
+  /** The selected model. OpenCode 2.x receives it through injected config, not
+   *  argv; other engines still get their own model flag. */
+  model?: string;
   cols?: number;
   rows?: number;
   /** When present, the agent is provisioned in the hive at spawn. */
@@ -673,7 +676,7 @@ const api = {
    *  spawned, and the terminal draws the card; the agent still exists. */
   /** `codexFolders`: a hive Codex start held, nothing spawned,
    *  until the person allows these project `.codex` folders (codexAllowFolder). */
-  spawnPty: (opts: SpawnPtyOptions): Promise<{ ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; seedPrompt?: string; cliMissing?: CliMissingState; codexFolders?: string[] }> =>
+  spawnPty: (opts: SpawnPtyOptions): Promise<{ ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; seedPrompt?: string; cliMissing?: CliMissingState; codexFolders?: string[]; warnings?: string[] }> =>
     ipcRenderer.invoke('pty:spawn', opts),
   /** Allow the folders this pty's held Codex start named, and start
    *  it. The result is the spawn's. */

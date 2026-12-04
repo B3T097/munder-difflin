@@ -130,15 +130,16 @@ test('the injected prompt survives the Windows ARRAY argv path byte for byte', a
   );
 });
 
-test('the OpenCode plugin lands in BOTH plugin/ and plugins/', async (t) => {
-  // Which directory the installed OpenCode scans is version-dependent and the
-  // bridge is LIVE-UNVERIFIED; writing both is cheap and removes the coin flip.
-  const { dir } = await floor(t, { provider: 'opencode' });
-  for (const name of ['plugin', 'plugins']) {
-    const p = path.join(dir, '.opencode', name, 'hive-bridge.js');
-    assert.ok(fs.existsSync(p), `missing ${p}`);
-    assert.ok(fs.readFileSync(p, 'utf8').includes('HIVE_SOCK'), 'must be the real bridge');
-  }
+test('the OpenCode V2 plugin lands in a per-agent directory', async (t) => {
+  const { dir, inj } = await floor(t, { provider: 'opencode' });
+  const pluginDir = inj.env.HIVE_OPENCODE_PLUGIN_DIR;
+  assert.ok(pluginDir, 'the plugin directory is injected');
+  const p = path.join(pluginDir, 'index.js');
+  assert.ok(fs.existsSync(p), `missing ${p}`);
+  const source = fs.readFileSync(p, 'utf8');
+  assert.ok(source.includes('HIVE_SOCK'), 'must be the real bridge');
+  assert.ok(source.includes('Plugin.define'), 'must use the V2 plugin API');
+  assert.equal(inj.env.OPENCODE_CONFIG_DIR, undefined, 'never replace the user global config dir');
 });
 
 test('OpenCode carries the protocol on --prompt, so the argv fix is what delivers it', async (t) => {

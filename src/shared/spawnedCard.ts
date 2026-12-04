@@ -28,6 +28,8 @@ export interface SpawnedCardInput {
   command?: string;
   /** argv main actually spawned with, when it differs from the command line. */
   args?: readonly string[];
+  /** The resolved model when it does not ride on argv (OpenCode 2.x config). */
+  model?: string;
   role?: string;
   worktreePath?: string;
   character?: string;
@@ -48,9 +50,10 @@ export interface SpawnedCard {
   accent?: string;
 }
 
-/** The value of `--model`, in either `--model x` or `--model=x` form. Every
- *  provider preset uses `--model` (agentProvider.ts). Undefined when absent, or
- *  when what follows the flag is another flag. */
+/** The value of `--model`, in either `--model x` or `--model=x` form. OpenCode
+ *  2.x's root TUI has no such flag and delivers the model by config; an
+ *  explicit `SpawnedCardInput.model` wins over this reader. Undefined when
+ *  absent, or when what follows the flag is another flag. */
 export function modelFromArgs(args: readonly string[]): string | undefined {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -72,8 +75,9 @@ export function spawnedCard(input: SpawnedCardInput): SpawnedCard {
     provider: inferAgentProvider(input.command, input.provider),
     cwd: input.cwd ?? '',
     command: input.command,
-    // The command line is what a restore replays, so it is asked first.
-    model: modelFromArgs(tokens.slice(1)) ?? modelFromArgs(input.args ?? []),
+    // An explicit model wins: OpenCode 2.x delivers it by config, so argv may
+    // legitimately carry none. Fall back to a legacy --model in the line/args.
+    model: input.model?.trim() || modelFromArgs(tokens.slice(1)) || modelFromArgs(input.args ?? []),
     role: input.role,
     worktreePath: input.worktreePath,
     character: input.character,

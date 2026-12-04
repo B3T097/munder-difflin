@@ -33,6 +33,14 @@ import {
   providerPreset,
   isClaudeProvider
 } from '@/store/config';
+import { autoFlagForCommand, deliversModelViaConfig } from '@shared/agentProvider';
+import { openCodeCommandKind } from '@shared/opencode';
+import {
+  modelFitsProvider,
+  modelOnProviderChange,
+  normalizeModelForProvider,
+  usableProviderDefault
+} from '@shared/providerModel';
 import { useRtl } from '@/i18n/useDirection';
 import { BooCopied, WebTick, settle, useKitOn } from './season/Kit';
 
@@ -207,8 +215,24 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
    *  appended. A manifest can never name the binary itself. */
   const hireCommand = (m: HireManifest): string => {
     const prov: AgentProvider = m.provider ?? inferAgentProvider(config.defaultCommand);
-    const base = buildSpawnCommand(config, m.model, prov);
-    return m.commandFlags?.length ? `${base} ${m.commandFlags.join(' ')}` : base;
+    const normalized = normalizeModelForProvider(prov, m.model);
+    const base = buildSpawnCommand(config, modelFitsProvider(prov, normalized).ok ? normalized : undefined, prov);
+    // A shared manifest may carry --model from an OpenCode 1.x era. On 2.x the
+    // model travels by config; leaving the flag on the line would make every
+    // spawn die with "Unrecognized flag". Drop it (and its value) here, before
+    // it ever reaches the spawn core.
+    const flags: string[] = [];
+    const raw = m.commandFlags ?? [];
+    for (let i = 0; i < raw.length; i++) {
+      const flag = raw[i];
+      const isModel = flag === '--model' || flag === '-m' || flag.startsWith('--model=') || flag.startsWith('-m=');
+      if (deliversModelViaConfig(prov) && isModel) {
+        if (flag === '--model' || flag === '-m') i++;
+        continue;
+      }
+      flags.push(flag);
+    }
+    return flags.length ? `${base} ${flags.join(' ')}` : base;
   };
 
   // Default provider follows whatever the global default command is (claude
@@ -238,8 +262,11 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
   // Picking a model rebuilds the command; the command field stays editable for
   // power users (it's the source of truth for the actual spawn).
   const pickModel = (id?: string) => {
-    setModel(id);
-    setCommand(buildSpawnCommand(config, id, provider));
+    const normalized = normalizeModelForProvider(provider, id);
+    const fit = modelFitsProvider(provider, normalized);
+    setModel(normalized);
+    setError(fit.ok ? undefined : `Model ${normalized}: ${fit.reason}.`);
+    setCommand(buildSpawnCommand(config, normalized, provider));
   };
   // Switching provider resets the model to that CLI's default and rebuilds the
   // command from the provider's preset binary (so Antigravity spawns `agy` and
@@ -247,11 +274,20 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
   // user's typed command rather than blanking it.
   const pickProvider = (id: AgentProvider) => {
     setProvider(id);
-    // Seed the model: Claude from the global defaultModel; other engines from the
-    // per-engine default set in Settings → AI Engines (providerDefaultModels), else
-    // the CLI default. This is what makes that Settings field live (Dwight NIT-1).
-    const nextModel = isClaudeProvider(id) ? config.defaultModel : config.providerDefaultModels?.[id];
+    // Keep the model only when it is valid for the new engine. A bare Claude id
+    // handed to OpenCode (or an OpenCode slug handed to Claude) is reset to CLI
+    // default; a NEW agent may instead take the configured per-engine default.
+    const changed = modelOnProviderChange(id, model);
+    const fallback = usableProviderDefault(id, config.providerDefaultModels?.[id], config.defaultModel);
+    const nextModel = changed.reset ? fallback : changed.model ?? fallback;
     setModel(nextModel);
+    if (changed.reset) {
+      setError(nextModel
+        ? `Previous model is not valid for ${providerPreset(id).label}; using ${nextModel}.`
+        : `Model reset to CLI default: the previous id is not valid for ${providerPreset(id).label}.`);
+    } else {
+      setError(undefined);
+    }
     const nextPreset = providerPreset(id);
     if (!isClaudeProvider(id) && !nextPreset.resumeFlag && !nextPreset.resumeSubcommand) {
       setResumeSessionId('');
@@ -378,8 +414,14 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
     // matching avatar rather than the Jim default (issue #191).
     setCharacter(m.character ? knownCharacter(m.character) : (characterForName(m.name ?? '') ?? knownCharacter(undefined)));
     setAccent(knownAccent(m.accent));
-    setProvider(m.provider ?? initialProvider);
-    setModel(m.model);
+    const manifestProvider = m.provider ?? initialProvider;
+    const manifestModel = normalizeModelForProvider(manifestProvider, m.model);
+    const manifestFit = modelFitsProvider(manifestProvider, manifestModel);
+    setProvider(manifestProvider);
+    setModel(manifestFit.ok ? manifestModel : undefined);
+    if (manifestModel && !manifestFit.ok) {
+      setError(`Imported model ${manifestModel} is not valid for ${providerPreset(manifestProvider).label}; starting on CLI default.`);
+    }
     setCommand(hireCommand(m));
     setDescription(m.description ?? 'a fresh harness');
     setGoal(m.goal ?? '');
@@ -433,6 +475,13 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
     if (!name.trim()) { setError(tr('addAgent.errName')); setSection('identity'); return; }
     if (!cwd) { setError(tr('addAgent.errFolder')); setSection('workspace'); return; }
     if (!command.trim()) { setError(tr('addAgent.errCommand')); setSection('engine'); return; }
+    const normalizedModel = normalizeModelForProvider(provider, model);
+    const modelFit = modelFitsProvider(provider, normalizedModel);
+    if (!modelFit.ok) {
+      setError(`Model ${normalizedModel}: ${modelFit.reason}. Pick another model or CLI default.`);
+      setSection('engine');
+      return;
+    }
 
     setBusy(true);
     const id = uniqueId(name);
@@ -448,7 +497,7 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
       goal: goal.trim() || undefined,
       command: command.trim(),
       provider,
-      model,
+      model: normalizedModel,
       isolate,
       resuming,
       resumeSessionId: resumeSessionId.trim(),
@@ -464,6 +513,7 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
       command: exe,
       provider,
       args,
+      model: normalizedModel,
       cols: 100,
       rows: 30,
       // When set, the main process spawns this agent in its own git worktree.
@@ -483,6 +533,7 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
         capabilities: hireMeta?.capabilities
       }
     });
+    if (spawnRes.warnings?.length) console.warn('[add-agent]', ...spawnRes.warnings);
     if (!spawnRes.ok) {
       setBusy(false);
       // The folder's own Codex settings wait for the person's OK.
@@ -991,6 +1042,18 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
                           );
                         })}
                       </div>
+                      <input
+                        value={model ?? ''}
+                        onChange={(e) => pickModel(e.target.value.trim() || undefined)}
+                        placeholder={provider === 'opencode' ? 'custom provider/model (e.g. deepseek/deepseek-flash)' : 'custom model id (blank = CLI default)'}
+                        aria-label={tr('addAgent.model')}
+                        style={{ ...inputStyle, marginTop: 6, fontFamily: 'var(--cth-font-mono)', fontSize: 13 }}
+                      />
+                      {model && !modelFitsProvider(provider, model).ok && (
+                        <span style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 12, color: 'var(--cth-coral)' }}>
+                          {modelFitsProvider(provider, model).reason}
+                        </span>
+                      )}
                     </Row>}
 
                     {/* OSS-model quick-picks (ondev-c) — local + third-party-provider
@@ -1060,7 +1123,7 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
                       </div>
                     )}
 
-                    <Row label={config.autoMode && preset.autoFlag ? tr('addAgent.commandAuto') : tr('addAgent.command')}>
+                    <Row label={config.autoMode && autoFlagForCommand(provider, command) ? tr('addAgent.commandAuto') : tr('addAgent.command')}>
                       <input
                         value={command}
                         onChange={(e) => setCommand(e.target.value)}
@@ -1075,6 +1138,11 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
                         }
                         style={{ ...inputStyle, fontFamily: 'var(--cth-font-mono)' }}
                       />
+                      {provider === 'opencode' && openCodeCommandKind(command) === 'mini' && config.autoMode && (
+                        <span style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 12, color: 'var(--cth-ink-700)', lineHeight: '17px' }}>
+                          OpenCode mini has no auto-approve flag. This agent starts in ask-first mode; use the OpenCode engine for autonomy.
+                        </span>
+                      )}
                     </Row>
                   </>
                 )}

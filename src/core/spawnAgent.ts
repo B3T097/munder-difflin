@@ -28,6 +28,10 @@ import { pickResumableSession } from '../shared/resumeKey';
 import { chooseResumeSession, providerSessionStore, sessionIdFits, type DirLister, type StoreContext } from '../shared/resumeStore';
 import { slowSpawnDelayMs } from '../shared/restoreSlow';
 import { argsWithAutoModeFlag, inferAgentProvider, isClaudeProvider, nonInteractiveEnvForProvider, providerPreset, installInfoForProvider } from '../shared/agentProvider';
+import { modelFitsProvider, normalizeModelForProvider } from '../shared/providerModel';
+import { normalizeOpenCodeCommand, openCodeCommandKind } from '../shared/opencode';
+import { buildOpenCodeConfigContent, openCodeModelAvailable, resolveOpenCodeCapabilities } from '../main/opencode';
+import { joinCommandLine, tokenizeCommand } from '../shared/commandLine';
 import { buildMissingCliScript, chooseInstallRung, describeMissingCli } from '../main/cliInstall';
 import { isPrintModeRun, type CliSetupState } from '../shared/cliSetup';
 import { checkSignedIn, hasSignInCheck } from '../main/cliReadiness';
@@ -66,7 +70,7 @@ export interface AgentRun<O extends PtyOwner> {
 
 /** Spawn options shared by the `pty:spawn` IPC handler and the god-triggered
  *  ephemeral-worker watcher. */
-export type AgentSpawnOptions = SpawnOptions & { hive?: AgentMeta; isolate?: boolean; /** 0.5.6: a clone reads its source's MCP rows. */ mcpAs?: string; resume?: boolean; requireResume?: boolean; resumeSessionId?: string; provider?: AgentProvider; noAutoInstall?: boolean;
+export type AgentSpawnOptions = SpawnOptions & { hive?: AgentMeta; isolate?: boolean; /** The model selected for this agent, delivered by config when the interface has no model flag. */ model?: string; /** 0.5.6: a clone reads its source's MCP rows. */ mcpAs?: string; resume?: boolean; requireResume?: boolean; resumeSessionId?: string; provider?: AgentProvider; noAutoInstall?: boolean;
   /** I2: the person pressed Install on the card, so a missing binary runs its
    *  installer now. Without it a missing binary only draws the card. */
   installNow?: boolean;
@@ -86,7 +90,7 @@ export type AgentSpawnOptions = SpawnOptions & { hive?: AgentMeta; isolate?: boo
    *  and nothing is started. */
   ownWorktreeOnly?: boolean };
 
-export type SpawnResult = { ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; seedPrompt?: string; cliMissing?: CliMissingState; signedIn?: boolean; codexFolders?: string[] };
+export type SpawnResult = { ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; seedPrompt?: string; cliMissing?: CliMissingState; signedIn?: boolean; codexFolders?: string[]; warnings?: string[] };
 
 /** What the spawn path reads and writes that belongs to its host. In the app
  *  every field is the index.ts object of the same name. `O` is the window
@@ -202,6 +206,9 @@ export function createSpawnAgent<O extends PtyOwner>(d: SpawnDeps<O>): (opts: Ag
     const provider = inferAgentProvider(opts.command, opts.provider ?? opts.hive?.provider);
     const claudeProvider = isClaudeProvider(provider);
     opts.provider = provider;
+    opts.model = normalizeModelForProvider(provider, opts.model);
+    asGiven.model = opts.model;
+    const spawnWarnings: string[] = [];
     if (opts.hive) opts.hive = { ...opts.hive, provider };
     // Activation-funnel entry (v0.4.6): every spawn REQUEST, so (attempted − spawned)
     // measures the fallout the whole rebuild exists to see. Gated on !noAutoInstall so
@@ -308,6 +315,77 @@ export function createSpawnAgent<O extends PtyOwner>(d: SpawnDeps<O>): (opts: Ag
         }
         syncKeepAwake();
         return res;
+      }
+    }
+    // Shape validation for every engine, before worktree/hive setup. It catches
+    // the cross-engine case (a bare Claude id on OpenCode, or vice versa) even
+    // when the UI or an old manifest missed it. Availability for OpenCode is a
+    // separate check below, against its own `models` list.
+    {
+      const fit = modelFitsProvider(provider, opts.model);
+      if (!fit.ok) {
+        return {
+          ok: false,
+          error: `The model "${opts.model}" is not valid for ${providerPreset(provider).label}: ${fit.reason}. Pick another model or CLI default.`
+        };
+      }
+    }
+    // OpenCode 2.x capability probe and command normalization. The probe is
+    // cached by binary identity, so a team restore pays for it once. It runs
+    // after the missing-CLI gate (the binary exists) and before worktree/hive
+    // setup, so an unsupported version or an unavailable model fails without
+    // leaving anything behind.
+    if (provider === 'opencode' && opts.loginScript === undefined) {
+      const engineBin = opts.command.trim().split(/\s+/)[0] || opts.command;
+      const enginePath = ptyManager.commandPath(engineBin) ?? engineBin;
+      const caps = await resolveOpenCodeCapabilities(enginePath, ptyManager.childEnv(opts.env));
+      if (!caps.supported) {
+        return {
+          ok: false,
+          error: `OpenCode 2.0.24 or newer is required (found ${caps.version ?? 'an unknown version'}). Update OpenCode, then start the agent again.`
+        };
+      }
+      const commandLine = joinCommandLine([opts.command, ...(opts.args ?? [])]);
+      const knownSurface = openCodeCommandKind(commandLine) !== 'other';
+      // A person's own wrapper is not an OpenCode surface we know; do not
+      // rewrite its argv. The preset path (the real `opencode` binary) does
+      // get normalized.
+      if (knownSurface) {
+        const normalized = normalizeOpenCodeCommand(
+          commandLine,
+          { model: opts.model, autoMode: readConfig().autoMode === true, standalone: caps.standalone }
+        );
+        const [normalizedBin, ...normalizedArgs] = tokenizeCommand(normalized.command);
+        if (normalizedBin) opts.command = normalizedBin;
+        opts.args = normalizedArgs;
+        opts.model = normalized.model;
+        const normalizedFit = modelFitsProvider('opencode', opts.model);
+        if (!normalizedFit.ok) {
+          return {
+            ok: false,
+            error: `The model "${opts.model}" is not valid for OpenCode: ${normalizedFit.reason}. Pick another model or CLI default.`
+          };
+        }
+        spawnWarnings.push(...normalized.warnings);
+        if (normalized.kind === 'run' && opts.hive) {
+          return {
+            ok: false,
+            error: 'OpenCode run is one-shot and exits after a turn, so it cannot be a permanent hive agent. Use the OpenCode engine (the interactive TUI) instead.'
+          };
+        }
+      } else {
+        spawnWarnings.push('OpenCode was selected with a custom command; Munder did not rewrite its argv or add agent flags.');
+      }
+      // Persist the normalized recipe for restart/wake. The next spawn still
+      // re-normalizes, so an older recipe cannot reintroduce --model.
+      asGiven.command = opts.command;
+      asGiven.args = opts.args;
+      asGiven.model = opts.model;
+      if (knownSurface) {
+        const availability = await openCodeModelAvailable(enginePath, ptyManager.childEnv(opts.env), opts.model);
+        if (!availability.ok) {
+          return { ok: false, error: availability.error ?? 'OpenCode model is not available.' };
+        }
       }
     }
     // A hive Codex agent loads its project's own `.codex` folders
@@ -421,7 +499,14 @@ export function createSpawnAgent<O extends PtyOwner>(d: SpawnDeps<O>): (opts: Ag
     // is a no-op and a flag the user typed on purpose, either way, is kept. Auto
     // mode off changes nothing. Before ensureAgent, so the provider's positional
     // hive prompt stays the last argument.
-    if (opts.hive) opts.args = argsWithAutoModeFlag(opts.args ?? [], readConfig().autoMode === true, provider);
+    if (opts.hive) {
+      opts.args = argsWithAutoModeFlag(
+        opts.args ?? [],
+        readConfig().autoMode === true,
+        provider,
+        joinCommandLine([opts.command, ...(opts.args ?? [])])
+      );
+    }
     // If the agent carries hive metadata, provision its workspace and add
     // provider-specific spawn injection. Non-Claude providers get shared AGENT_*
     // env only; Claude Code also gets prompt/settings hook args.
@@ -720,11 +805,15 @@ export function createSpawnAgent<O extends PtyOwner>(d: SpawnDeps<O>): (opts: Ag
       //    spawned model's provider prefix when we can identify it; fall back to all
       //    stored keys when the model/prefix is unknown (default model, qwen slugs,
       //    custom). Reduces the blast radius vs handing every CLI all keys.
-      const modelIdx = (opts.args ?? []).indexOf('--model');
-      const modelSlug = modelIdx >= 0 ? (opts.args?.[modelIdx + 1] ?? '') : '';
+      //    The model now arrives on opts.model for OpenCode (config-delivered), so
+      //    reading only argv would silently widen this to every key.
+      const argModelIdx = (opts.args ?? []).findIndex((a) => a === '--model' || a === '-m');
+      const argModel = argModelIdx >= 0 ? (opts.args?.[argModelIdx + 1] ?? '') : '';
+      const modelSlug = (opts.model ?? argModel ?? '').trim();
       const prefix = modelSlug.includes('/') ? modelSlug.split('/')[0].toLowerCase() : '';
       const PREFIX_BACKEND: Record<string, string> = {
-        anthropic: 'anthropic', openai: 'openai', google: 'google', gemini: 'google', groq: 'groq', openrouter: 'openrouter'
+        anthropic: 'anthropic', openai: 'openai', google: 'google', gemini: 'google',
+        groq: 'groq', openrouter: 'openrouter', deepseek: 'deepseek'
       };
       const scoped = PREFIX_BACKEND[prefix];
       const backends = scoped ? [scoped] : Object.keys(BACKEND_KEY_ENV);
@@ -739,23 +828,27 @@ export function createSpawnAgent<O extends PtyOwner>(d: SpawnDeps<O>): (opts: Ag
       // 2) Floor auto-state for pi's bundled extension auto-allow (guardrail #5): it
       //    only auto-approves tool calls when this is '1' (i.e. floor auto mode on).
       extra.HIVE_AUTO_APPROVE = cfg.autoMode ? '1' : '0';
-      // 3) OpenCode's auto-approve + local provider live in its single config-injection
-      //    env var, built dynamically so permission:allow is GATED on autoMode (#2).
+      // 3) OpenCode 2.x reads model/instructions/plugins from this per-process
+      //    config with --standalone. It deliberately contains NO permission rules:
+      //    --auto already means “approve what is not explicitly denied”, and an
+      //    injected allow would be able to override the user's own deny rules.
       if (provider === 'opencode') {
-        const oc: Record<string, unknown> = { autoupdate: false };
-        if (cfg.autoMode) oc.permission = { edit: 'allow', bash: 'allow', webfetch: 'allow' };
         const baseUrl = cfg.providerBaseUrls?.opencode;
-        if (baseUrl) {
-          // Register the model id the user actually selects (the part after 'local/')
-          // so `--model local/<id>` resolves; default to 'local'. Without this the
-          // dropdown's `local/llama3` failed against a config that only declared model
-          // 'local' (Jim verify-opencode MUST-FIX #2).
-          const localModel = (prefix === 'local' && modelSlug.slice(6)) || 'local';
-          oc.provider = {
-            local: { npm: '@ai-sdk/openai-compatible', name: 'Local (self-hosted)', options: { baseURL: baseUrl }, models: { [localModel]: { name: localModel } } }
-          };
+        const local = baseUrl
+          ? { baseUrl, model: (prefix === 'local' && modelSlug.slice('local/'.length)) || 'local' }
+          : undefined;
+        extra.OPENCODE_CONFIG_CONTENT = buildOpenCodeConfigContent({
+          model: opts.model,
+          identityFile: opts.env?.HIVE_OPENCODE_IDENTITY,
+          pluginDir: opts.env?.HIVE_OPENCODE_PLUGIN_DIR,
+          local
+        });
+        // The plugin directory and identity are consumed above; keep the child
+        // environment free of Munder's own bookkeeping.
+        if (opts.env) {
+          delete opts.env.HIVE_OPENCODE_PLUGIN_DIR;
+          delete opts.env.HIVE_OPENCODE_IDENTITY;
         }
-        extra.OPENCODE_CONFIG_CONTENT = JSON.stringify(oc);
       }
       opts.env = { ...(opts.env ?? {}), ...extra };
     }
@@ -815,7 +908,15 @@ export function createSpawnAgent<O extends PtyOwner>(d: SpawnDeps<O>): (opts: Ag
     const worktreePath = worktreePaths.get(opts.id);
     // `cwd` echoes back the TILDE-EXPANDED absolute path so the renderer's agent
     // record matches what the registry and the PTY actually used.
-    return { ...res, cwd: opts.cwd, ...(worktreePath ? { worktreePath } : {}), ...(resumeNotFound ? { resumeNotFound: true } : {}), ...(didResume ? { resumed: true } : {}), ...(seedPrompt ? { seedPrompt } : {}) };
+    return {
+      ...res,
+      cwd: opts.cwd,
+      ...(worktreePath ? { worktreePath } : {}),
+      ...(resumeNotFound ? { resumeNotFound: true } : {}),
+      ...(didResume ? { resumed: true } : {}),
+      ...(seedPrompt ? { seedPrompt } : {}),
+      ...(spawnWarnings.length > 0 ? { warnings: spawnWarnings } : {})
+    };
   }
 
   return spawnAgentCore;

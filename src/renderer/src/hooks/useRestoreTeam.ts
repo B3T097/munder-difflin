@@ -3,7 +3,7 @@ import { useStore, type Agent } from '@/store/store';
 import { buildSpawnCommand, inferAgentProvider, tokenizeCommand, type HarnessConfig } from '@/store/config';
 import { respawnAgent, rendererRespawnDeps } from './respawnAgent';
 import { splitRestorable } from '@/hooks/restoreGate';
-import { commandWithModel } from '@shared/liveModel';
+import { commandWithModel, modelInCommand } from '@shared/liveModel';
 
 /** "Restore team" — respawn every worker from the previous session.
  *
@@ -230,7 +230,7 @@ export function useRestoreTeam(config?: HarnessConfig | null): RestoreTeamState 
           // original id, its own worktree when that is still on disk (the base
           // repo when it is not), prior CLI session resumed, so the registry
           // entry, memory.md and inbox reattach by id. See hooks/respawnAgent.ts.
-          const res = await respawnAgent(a, { provider, exe: exe ?? '', args }, rendererRespawnDeps);
+          const res = await respawnAgent(a, { provider, exe: exe ?? '', args, model: a.model ?? modelInCommand(a.command, provider) }, rendererRespawnDeps);
           if (res.outcome === 'respawned') {
             if (res.worktreeGone) {
               console.warn(`[restore] worktree gone for ${a.id} (${a.worktreePath}); falling back to base repo ${a.cwd}`);

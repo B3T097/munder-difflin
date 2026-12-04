@@ -114,16 +114,32 @@ test('an explicit stance wins for non-claude providers too (no doubled flag)', (
   assert.deepEqual(l.args, ['--dangerously-bypass-approvals-and-sandbox']);
 });
 
-test('a provider whose preset declares no auto flag gets nothing appended', () => {
-  assert.deepEqual(launch({ requestCommand: 'opencode', autoMode: true }).args, []);
+test('OpenCode root gets --auto, mini does not, and the model stays off argv', () => {
+  // The root TUI accepts --auto and rejects --model; mini is the inverse.
+  const root = launch({ requestCommand: 'opencode', requestModel: 'deepseek/deepseek-flash', autoMode: true });
+  assert.deepEqual(root.args, ['--auto']);
+  assert.equal(root.model, 'deepseek/deepseek-flash');
+  const mini = launch({ requestCommand: 'opencode mini', requestModel: 'deepseek/deepseek-flash', autoMode: true });
+  assert.deepEqual(mini.args, ['mini']);
+  assert.equal(mini.model, 'deepseek/deepseek-flash');
+  // A legacy --model is read into the model field; spawnAgentCore removes it
+  // from the root TUI argv.
+  const legacy = launch({ requestCommand: 'opencode --model deepseek/deepseek-flash' });
+  assert.equal(legacy.model, 'deepseek/deepseek-flash');
+  assert.deepEqual(liveModelOfArgs(legacy.args), 'deepseek/deepseek-flash');
   assert.deepEqual(launch({ requestCommand: 'my-own-tool', autoMode: true }).args, []);
 });
+
+function liveModelOfArgs(args) {
+  const i = args.indexOf('--model');
+  return i >= 0 ? args[i + 1] : undefined;
+}
 
 test('a multi-token auto flag appends whole, and the stance check is by token', () => {
   // copilot's flag starts with `-s`; a substring check would read the `-s` inside
   // --summarize as an explicit stance and skip the append.
   const l = launch({ requestCommand: 'copilot --summarize', autoMode: true });
-  assert.deepEqual(l.args, ['--summarize', '-s', '--allow-all-tools', '--no-ask-user']);
+  assert.deepEqual(l.args, ['--summarize', '--allow-all-tools', '--no-ask-user']);
 });
 
 test("an explicit request provider picks that provider's flag for a custom binary", () => {
@@ -138,10 +154,10 @@ test('a missing command resolves from an explicit provider before the configured
   assert.deepEqual(l.args, ['-a', 'never', '-s', 'workspace-write']);
 });
 
-test('provider-only resolution honors providers whose auto-mode stance is config-based', () => {
+test('provider-only resolution uses the OpenCode root auto flag, not a stale one', () => {
   const l = launch({ requestProvider: 'opencode', defaultCommand: 'claude', autoMode: true });
   assert.equal(l.bin, 'opencode');
-  assert.deepEqual(l.args, []);
+  assert.deepEqual(l.args, ['--auto']);
 });
 
 test('custom and invalid providers preserve the configured command fallback', () => {

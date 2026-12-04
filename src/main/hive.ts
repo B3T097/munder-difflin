@@ -1788,14 +1788,13 @@ export class HiveManager {
               env.PI_CODING_AGENT_DIR = this.installPiHooks(dir);
             }
             else if (desc.shim === 'opencode') {
-              // OpenCode (anomalyco/opencode) has no Claude-shaped Stop hook, but its
-              // plugin API exposes a real session.idle event (god Decision 1). We drop
-              // a bundled plugin into a PER-AGENT OPENCODE config dir that posts
-              // HIVE_SOCK payloads on tool.execute.before/after + session.idle — the
-              // same Stop→drain semantics, provider-agnostic, no traffic interception.
-              // LIVE-UNVERIFIED (plugin auto-load + session.idle firing); the renderer
-              // idle inbox-wake nudge is the guaranteed drain fallback.
-              env.OPENCODE_CONFIG_DIR = this.installOpenCodePlugin(dir, opts.theme);
+              // OpenCode 2.x loads plugins through its V2 API. The plugin is a
+              // per-agent directory referenced by OPENCODE_CONFIG_CONTENT.plugins;
+              // we deliberately do NOT set OPENCODE_CONFIG_DIR, because it replaces
+              // the user's global config directory and hides their plugins.
+              const bridge = this.installOpenCodePlugin(dir);
+              if (existsSync(join(bridge.pluginDir, 'index.js'))) env.HIVE_OPENCODE_PLUGIN_DIR = bridge.pluginDir;
+              if (existsSync(bridge.identityFile)) env.HIVE_OPENCODE_IDENTITY = bridge.identityFile;
             }
             else if (desc.shim === 'gemini') {
               // Point only this worker at a per-agent system settings file so
@@ -4010,54 +4009,26 @@ export class HiveManager {
     return home;
   }
 
-  /** OpenCode (anomalyco/opencode) bridge — god Decision 1 (native plugin, not proxy).
-   *  OpenCode has no Claude-shaped Stop hook, but its plugin API exposes a real
-   *  `session.idle` lifecycle event. We drop a bundled PLUGIN into a PER-AGENT config
-   *  dir's `plugin/` folder (OpenCode auto-loads `*.js` plugins from there) that posts
-   *  HIVE_SOCK payloads on tool.execute.before/after + session.idle — the same
-   *  Stop→drain semantics as codex's hooks, provider-agnostic, no traffic interception.
-   *  Returns the config dir for OPENCODE_CONFIG_DIR (isolates from ~/.config/opencode).
+  /** OpenCode 2.x bridge — a V2 plugin in a per-agent directory.
    *
-   *  LIVE-UNVERIFIED: plugin auto-load + session.idle firing + the inject path need
-   *  BYOK keys to confirm; written best-effort, wrapped so it can't break the spawn.
-   *  The renderer idle inbox-wake nudge is the guaranteed drain fallback. */
-  private installOpenCodePlugin(dir: string, theme?: 'light' | 'dark'): string {
-    const home = join(dir, '.opencode');
+   *  OpenCode 2.x does NOT run V1 plugin functions (verified on 2.4.4), and it
+   *  reads V2 plugins from a directory listed in `plugins`. The directory is
+   *  injected through OPENCODE_CONFIG_CONTENT, not through OPENCODE_CONFIG_DIR:
+   *  that variable replaces the user's global config directory and hides their
+   *  own plugins.
+   *
+   *  Returns the directory to list in `plugins` and the identity file to list in
+   *  `instructions`. Both are consumed by spawnAgentCore when it builds the
+   *  per-process config. Best-effort: a failure leaves the renderer idle nudge
+   *  as the guaranteed inbox fallback. */
+  private installOpenCodePlugin(dir: string): { pluginDir: string; identityFile: string } {
+    const pluginDir = join(dir, '.opencode', 'hive-bridge');
+    const identityFile = join(dir, HIVE_IDENTITY_FILE);
     try {
-      // Theme: OpenCode's `system` theme keeps the terminal's own fg/bg (xterm's,
-      // which already follows the app theme) and builds its greys from the
-      // detected background, so it reads right on light AND dark. Written to
-      // tui.json (current builds) and opencode.json (older builds read `theme`
-      // there and migrate it; the migration skips when tui.json already exists).
-      // Per-agent dir only, the user's ~/.config/opencode is never touched.
-      if (theme) {
-        mkdirSync(home, { recursive: true });
-        const choice = { theme: 'system' };
-        writeFileSync(join(home, 'tui.json'), JSON.stringify({ $schema: 'https://opencode.ai/tui.json', ...choice }, null, 2), 'utf8');
-      }
-      // Absolute instruction path: OpenCode reloads this for every session;
-      // its event plugin is fire-and-forget and cannot return hook context.
-      mkdirSync(home, { recursive: true });
-      const configPath = join(home, 'opencode.json');
-      const existing = existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf8')) : {};
-      const identityFile = join(dir, HIVE_IDENTITY_FILE);
-      const instructions = Array.isArray(existing.instructions) ? existing.instructions : [];
-      writeFileSync(configPath, JSON.stringify({ ...existing, ...(theme ? { theme: 'system' } : {}), instructions: [...new Set([...instructions, identityFile])] }, null, 2), 'utf8');
-      // BOTH `plugin/` and `plugins/`. OpenCode's current docs specify `plugins/`
-      // (plural); older builds — and the shape this bridge was originally written
-      // against — auto-load from `plugin/` (singular). Since the whole bridge is
-      // LIVE-UNVERIFIED (no BYOK keys to prove which the installed version reads),
-      // guessing one of them is a coin flip whose losing side is silent: the plugin
-      // simply never loads and the agent's only inbox drain becomes the renderer
-      // nudge. Writing the same ~2KB file twice costs nothing, is idempotent, and
-      // is correct whichever directory the installed OpenCode actually scans.
-      for (const name of ['plugin', 'plugins']) {
-        const pluginDir = join(home, name);
-        mkdirSync(pluginDir, { recursive: true });
-        writeFileSync(join(pluginDir, 'hive-bridge.js'), OPENCODE_PLUGIN, 'utf8');
-      }
+      mkdirSync(pluginDir, { recursive: true });
+      writeFileSync(join(pluginDir, 'index.js'), OPENCODE_PLUGIN, 'utf8');
     } catch (e) { console.error('[hive] installOpenCodePlugin failed:', e); }
-    return home;
+    return { pluginDir, identityFile };
   }
 
   /** Crush (charmbracelet/crush) proxy routing. Crush has NO base-URL env override, so
@@ -5189,17 +5160,19 @@ module.exports.activate = function (pi) { return register(pi); };
 module.exports.default = module.exports;
 `;
 
-// ─── opencode bridge plugin (written to <agentDir>/.opencode/plugin/) ────────
-// A bundled plugin for OpenCode (anomalyco/opencode) — god Decision 1. OpenCode
-// has no Claude-shaped Stop hook but its plugin API exposes a real session.idle
-// event; this posts cth-hook-shaped payloads to HIVE_SOCK on tool.execute.before/
-// after + session.idle, and chat.message as UserPromptSubmit (the proof a
-// typed line was sent). The session.idle→Stop keeps status in step (→ idle) so the
-// renderer idle inbox-wake nudge delivers mail. ESM (OpenCode runs on Bun). Fully
-// wrapped. LIVE-UNVERIFIED (plugin auto-load + session.idle firing need BYOK keys).
+// ─── opencode bridge plugin (written to <agentDir>/.opencode/hive-bridge/) ──
+// A bundled V2 plugin for OpenCode 2.x. It posts cth-hook-shaped payloads to
+// HIVE_SOCK on tool hooks, prompt admission, and the end of a turn. OpenCode
+// 2.4 emits session.execution.succeeded (the older docs say session.idle), so
+// both are treated as Stop. The plugin directory is listed in the per-process
+// OPENCODE_CONFIG_CONTENT; OPENCODE_CONFIG_DIR is never overridden, because it
+// would hide the user's global plugins and configuration.
 const OPENCODE_PLUGIN = `import { createConnection } from 'node:net';
+import { Plugin } from '@opencode/plugin';
+
 const SOCK = process.env.HIVE_SOCK;
 const AGENT = process.env.AGENT_ID || null;
+
 function post(payload) {
   try {
     if (!SOCK) return;
@@ -5208,30 +5181,45 @@ function post(payload) {
     c.on('error', () => {});
   } catch (e) {}
 }
-export const HiveBridge = async () => {
-  return {
-    event: async (input) => {
-      try { if (input && input.event && input.event.type === 'session.idle') post({ hook_event_name: 'Stop' }); } catch (e) {}
-    },
-    'tool.execute.before': async (input) => {
-      try { post({ hook_event_name: 'PreToolUse', tool_name: input && (input.tool || input.name) }); } catch (e) {}
-    },
-    'tool.execute.after': async (input) => {
-      try { post({ hook_event_name: 'PostToolUse', tool_name: input && (input.tool || input.name) }); } catch (e) {}
-    },
-    // The line OpenCode took, said as Claude's UserPromptSubmit says it. Without it nothing proved a line
-    // typed into OpenCode was sent: the queue row stayed, and mail typed after it was held. The words typed (its text parts), not what OpenCode adds of its own (synthetic).
-    // Only the end is sent: the app reads a prompt's last words, and a long paste stays under the frame limit.
-    'chat.message': async (input, output) => {
+
+// OpenCode 2.x plugin API. V1 plugin functions are not called by 2.4.4.
+export default Plugin.define({
+  id: 'munder.hive',
+  async setup(ctx) {
+    const controller = new AbortController();
+    // session.idle is OpenCode's Stop: it is what wakes the inbox drain and
+    // moves the worker back to idle.
+    void (async () => {
       try {
-        const parts = output && Array.isArray(output.parts) ? output.parts : [];
-        const text = parts.filter((p) => p && p.type === 'text' && typeof p.text === 'string' && !p.synthetic && !p.ignored).map((p) => p.text).join('\\n');
-        if (text) post({ hook_event_name: 'UserPromptSubmit', prompt: text.slice(-4096) });
+        for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+          const type = event && event.type;
+          // OpenCode 2.4 emits session.execution.succeeded/failed at the end of
+          // a turn; older 2.x docs still say session.idle. Accept both.
+          if (type === 'session.idle' || type === 'session.execution.succeeded' || type === 'session.execution.failed' || type === 'session.execution.cancelled') {
+            post({ hook_event_name: 'Stop', session_id: event.data && event.data.sessionID });
+          }
+        }
       } catch (e) {}
-    }
-  };
-};
-export default HiveBridge;
+    })();
+    try {
+      await ctx.tool.hook('execute.before', (event) => {
+        try { post({ hook_event_name: 'PreToolUse', tool_name: event && event.tool, session_id: event && event.sessionID }); } catch (e) {}
+      });
+      await ctx.tool.hook('execute.after', (event) => {
+        try { post({ hook_event_name: 'PostToolUse', tool_name: event && event.tool, session_id: event && event.sessionID }); } catch (e) {}
+      });
+      // The line OpenCode took, as Claude's UserPromptSubmit reports it. Without
+      // it the queue cannot prove a typed line was sent.
+      await ctx.session.hook('prompt', (event) => {
+        try {
+          const text = event && event.prompt && event.prompt.text;
+          if (text) post({ hook_event_name: 'UserPromptSubmit', prompt: String(text).slice(-4096), session_id: event && event.sessionID });
+        } catch (e) {}
+      });
+    } catch (e) {}
+    return () => controller.abort();
+  }
+});
 `;
 
 // ─── proxy-bridge sidecar (written to <hive>/bin/hive-proxy.cjs) ─────────────

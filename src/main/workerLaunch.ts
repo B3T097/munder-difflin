@@ -4,13 +4,17 @@
  * while reporting success, which is what earned it a unit test.
  */
 import {
-  autoModeFlagForProvider,
+  autoFlagForCommand,
   commandForExplicitProvider,
   hasAutoModeStance,
   inferAgentProvider,
+  legacyModelFlagsForProvider,
+  modelFlagForProvider,
   normalizeAgentProvider
 } from '../shared/agentProvider';
 import { joinCommandLine, tokenizeCommand } from '../shared/commandLine';
+import { normalizeModelForProvider } from '../shared/providerModel';
+import { modelInCommand } from '../shared/liveModel';
 
 /** What main can read of a lasting agent's launch (0.5.6, for a clone). The
  *  hive registry holds the provider alone; the line an agent starts on and the
@@ -63,8 +67,8 @@ export function cloneEngine(
   const tokens = tokenizeCommand(source.command ?? '');
   const kept: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i] === '--model') { i++; continue; }
-    if (!tokens[i].startsWith('--model=')) kept.push(tokens[i]);
+    if (tokens[i] === '--model' || tokens[i] === '-m') { i++; continue; }
+    if (!tokens[i].startsWith('--model=') && !tokens[i].startsWith('-m=')) kept.push(tokens[i]);
   }
   return { command: kept.length > 0 ? joinCommandLine(kept) : undefined, provider: source.provider, model: request.model };
 }
@@ -101,10 +105,13 @@ export function cloneBrief(source: {
 export interface WorkerLaunch {
   /** The executable name alone — what the PTY layer resolves and spawns. */
   bin: string;
-  /** Everything else, in argv form, model flag included when applicable. */
+  /** Everything else, in argv form. A model flag appears only when the
+   *  selected interface accepts one. */
   args: string[];
   /** The full effective command line, for display and floor cards. */
   command: string;
+  /** The resolved model even when it must travel by configuration. */
+  model?: string;
 }
 
 export function buildWorkerLaunch(opts: {
@@ -144,7 +151,7 @@ export function buildWorkerLaunch(opts: {
   // request still wins: the flag's leading token already present as a TOKEN
   // (not substring — copilot's flag starts with `-s`) means the request chose.
   const provider = inferAgentProvider(command, requestProvider);
-  const autoFlag = opts.autoMode ? autoModeFlagForProvider(provider) : '';
+  const autoFlag = opts.autoMode ? autoFlagForCommand(provider, command) : '';
   if (autoFlag && !hasAutoModeStance(tokenizeCommand(command), provider)) {
     command += ` ${autoFlag}`;
   }
@@ -167,8 +174,18 @@ export function buildWorkerLaunch(opts: {
     provider === 'claude' && typeof opts.fallbackModel === 'string' && opts.fallbackModel.trim()
       ? opts.fallbackModel.trim()
       : '';
-  const model =
-    typeof opts.requestModel === 'string' && opts.requestModel.trim() ? opts.requestModel.trim() : fallback;
-  const args = [...flags, ...(model && !flags.includes('--model') ? ['--model', model] : [])];
-  return { bin, args, command };
+  const model = normalizeModelForProvider(
+    provider,
+    typeof opts.requestModel === 'string' && opts.requestModel.trim()
+      ? opts.requestModel.trim()
+      : fallback || modelInCommand(command, provider)
+  );
+  // Only a flag the interface actually accepts goes on argv. OpenCode 2.x's
+  // root TUI rejects --model; its model is returned separately and injected as
+  // OPENCODE_CONFIG_CONTENT.model by spawnAgentCore.
+  const modelFlag = modelFlagForProvider(provider);
+  const legacyFlags = legacyModelFlagsForProvider(provider);
+  const lineNamesModel = flags.some((flag) => legacyFlags.some((f) => flag === f || flag.startsWith(`${f}=`)));
+  const args = [...flags, ...(model && modelFlag && !lineNamesModel ? [modelFlag, model] : [])];
+  return { bin, args, command, model };
 }
